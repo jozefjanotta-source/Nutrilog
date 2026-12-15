@@ -13,9 +13,10 @@ ChatGPT editing is optional and disabled until the owner enables it in Nutrilog 
 - `get_food_editing_status`: reports whether food editing is enabled, without returning credentials.
 - `add_food_log`: adds one dated entry with the food, meal, portion and explicit nutrition totals.
 - `update_food_log`: edits one stable entry ID after checking the revision from a fresh daily read. A portion multiplier scales all nutrition totals.
+- `delete_food_log`: deletes one diary entry using its current date, ID and revision. Reusable foods are unchanged. Update each device before using deletion so it can process the encrypted deletion record.
 - `add_food_to_database`: adds one sourced, reusable food after an exact-name duplicate check. Values can be supplied per 100 g/ml or per supported item unit.
 
-These tools do not delete entries or change recovery or body-weight goals. All writes require the same editing opt-in as diary changes.
+These tools do not change recovery or body-weight goals. All writes require the same editing opt-in as diary changes.
 
 - `add_body_measurement`: saves explicitly supplied weight, waist, body fat, fat mass, muscle, water and/or visceral-fat values for a date.
 - `get_nutrition_targets`: reads the targets applicable on a date and their revision.

@@ -370,7 +370,7 @@ body{display:flex;flex-direction:column;max-width:680px;margin:0 auto}
 <div id="view-add" class="page">
   <div class="food-source-actions">
     <button class="barcode-start" onclick="openBarcodeScanner()"><span aria-hidden="true">&#128247;</span> Scan barcode</button>
-    <button class="barcode-start" onclick="openLabelEntry()"><span aria-hidden="true">&#128196;</span> Add from label</button>
+    <button class="barcode-start" onclick="openLabelEntry('',true)"><span aria-hidden="true">&#128196;</span> Add from label</button>
   </div>
   <div class="search-wrap">
     <span class="search-icon">&#128269;</span>
@@ -414,9 +414,14 @@ body{display:flex;flex-direction:column;max-width:680px;margin:0 auto}
     <div id="label-entry-form">
       <div class="label-photo-box">
         <div class="label-photo-actions">
-          <label class="label-photo-button" for="lf-photo"><span aria-hidden="true">&#128247;</span> Take photo of label</label>
-          <input id="lf-photo" type="file" accept="image/*" capture="environment" style="display:none" onchange="scanNutritionLabelPhoto(this.files[0])">
-          <span class="barcode-product-meta">or choose an existing photo</span>
+          <button type="button" class="label-photo-button" id="lf-start" onclick="startLabelCamera()">Scan label</button>
+          <label class="barcode-product-meta" for="lf-photo" style="cursor:pointer" onclick="stopLabelCamera()">Choose photo</label>
+          <input id="lf-photo" type="file" accept="image/*" style="display:none" onchange="scanNutritionLabelPhoto(this.files[0])">
+        </div>
+        <div id="lf-camera" hidden>
+          <video id="lf-video" playsinline muted autoplay style="width:100%;max-height:42vh"></video>
+          <button type="button" class="label-photo-button" onclick="captureLabel()">Read label</button>
+          <button type="button" class="modal-cancel" onclick="stopLabelCamera();lsSet('nl_label_camera',false)">Use manual entry</button>
         </div>
         <img id="lf-photo-preview" class="label-photo-preview" alt="Nutrition label preview">
         <div id="lf-photo-status" class="label-photo-progress" role="status" aria-live="polite">The photo is read on this device. It is not saved with the food.</div>
@@ -778,7 +783,7 @@ body{display:flex;flex-direction:column;max-width:680px;margin:0 auto}
     <div id="gist-msg" style="display:none;font-size:var(--fs-sm);margin-top:8px"></div>
     <div style="background:var(--surface2);border-radius:var(--radius-sm);padding:12px;margin-top:14px;font-size:var(--fs-sm);line-height:1.5">
       <b>ChatGPT editing</b>
-      <p style="margin:6px 0;color:var(--text2)">Let your private connector add or change foods, add body measurements, and set calorie and macro targets when you ask. Your GitHub token is stored encrypted with your recovery key. Pull or reopen NutriLog to receive the changes.</p>
+      <p style="margin:6px 0;color:var(--text2)">Let your private connector add, change or delete diary entries, add body measurements, and set calorie and macro targets when you ask. Your GitHub token is stored encrypted with your recovery key. Pull or reopen NutriLog to receive the changes.</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button type="button" class="btn-sm" onclick="setChatGPTFoodEditing(true)">Enable ChatGPT editing</button>
         <button type="button" class="btn-sm" onclick="setChatGPTFoodEditing(false)">Disable editing</button>
@@ -1787,7 +1792,59 @@ function foodByBarcode(code){
   if(databaseIndex>=0)return{...DB[databaseIndex],_src:'builtin',_index:databaseIndex,_existing:true};
   return null;
 }
+let labelCameraSession=0;
+function stopLabelCamera(){
+  labelCameraSession++;
+  const video=document.getElementById('lf-video');
+  video.srcObject?.getTracks().forEach(track=>track.stop());
+  video.srcObject=null;
+  const panel=document.getElementById('lf-camera');
+  if(!panel.hidden)document.getElementById('lf-photo-status').textContent='Scan a label, choose a photo or enter values manually.';
+  panel.hidden=true;
+  document.getElementById('lf-start').style.display='';
+}
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stopLabelCamera()});
+window.addEventListener('pagehide',stopLabelCamera);
+async function startLabelCamera(){
+  resetLabelPhoto();
+  const session=labelCameraSession;
+  const status=document.getElementById('lf-photo-status');
+  const video=document.getElementById('lf-video');
+  document.getElementById('lf-start').style.display='none';
+  document.getElementById('lf-camera').hidden=false;
+  status.textContent='Starting camera…';
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}}});
+    if(session!==labelCameraSession){stream.getTracks().forEach(track=>track.stop());return}
+    video.srcObject=stream;
+    await video.play();
+    if(session!==labelCameraSession)return;
+    lsSet('nl_label_camera',true);
+    status.textContent='Fit the nutrition table in the frame and tap Read label. Processing stays on this device.';
+  }catch(e){
+    if(session!==labelCameraSession)return;
+    stopLabelCamera();
+    lsSet('nl_label_camera',false);
+    status.textContent='Camera unavailable. Allow camera access in site settings, choose a photo or enter values manually.';
+  }
+}
+function captureLabel(){
+  const video=document.getElementById('lf-video');
+  if(!video.srcObject||video.readyState<2)return;
+  const canvas=document.createElement('canvas');
+  canvas.width=video.videoWidth;
+  canvas.height=video.videoHeight;
+  canvas.getContext('2d').drawImage(video,0,0);
+  stopLabelCamera();
+  const session=labelCameraSession;
+  canvas.toBlob(blob=>{
+    if(session!==labelCameraSession)return;
+    if(blob)scanNutritionLabelPhoto(blob);
+    else document.getElementById('lf-photo-status').textContent='Capture failed. Try another photo.';
+  },'image/jpeg',0.95);
+}
 function resetLabelPhoto(){
+  stopLabelCamera();
   labelOcrSession++;
   if(labelOcrWorker){
     try{labelOcrWorker.terminate()}catch(e){}
@@ -1801,7 +1858,7 @@ function resetLabelPhoto(){
   const status=document.getElementById('lf-photo-status');
   if(status){status.textContent='The photo is read on this device. It is not saved with the food.';status.style.color='var(--text2)'}
 }
-function openLabelEntry(barcode=''){
+function openLabelEntry(barcode='',scan=false){
   if(document.getElementById('barcode-modal').style.display!=='none')closeBarcodeScanner();
   resetLabelPhoto();
   ['lf-name','lf-brand','lf-piece','lf-cal','lf-prot','lf-carb','lf-fat','lf-fiber'].forEach(id=>document.getElementById(id).value='');
@@ -1813,7 +1870,8 @@ function openLabelEntry(barcode=''){
   document.getElementById('label-modal').style.display='flex';
   labelCandidate=null;
   updateLabelUnitText();
-  setTimeout(()=>document.getElementById('lf-name').focus(),0);
+  if(scan&&lsGet('nl_label_camera',true))startLabelCamera();
+  else document.getElementById('lf-name').focus();
 }
 function closeLabelEntry(event){
   if(event&&event.target!==document.getElementById('label-modal'))return;
@@ -1960,6 +2018,7 @@ function reviewLabelFood(){
   const error=document.getElementById('label-error');
   if(result.error){error.textContent=result.error;return;}
   error.textContent='';
+  stopLabelCamera();
   labelCandidate=result.food;
   const food=result.food,unit=food.unit;
   const sourceLine=(result.brand?'Brand: '+escHtml(result.brand)+' · ':'')+(result.barcode?'Barcode: '+escHtml(result.barcode):'No barcode');
@@ -3585,14 +3644,20 @@ async function mergeConnectorFoodEdits(payload,gist){
     const batch=await Promise.all(names.slice(i,i+10).map(async name=>{
       const content=await readGistFileContent(gist.files[name]);
       const edit=JSON.parse(await decryptGistText(content,state.gistEncryptionKey));
-      if(edit.format!=='nutrilog-food-edit'||edit.version!==1||!['add_food_log','update_food_log'].includes(edit.action)||!/^[A-Za-z0-9_-]{8,64}$/.test(edit.operation_id||'')||!Number.isFinite(Date.parse(edit.created_at))||!edit.entry||!edit.entry.id||!/^\d{4}-\d{2}-\d{2}$/.test(edit.entry.date)||!Number.isFinite(Date.parse(edit.entry.updatedAt)))throw new Error('An encrypted ChatGPT food change is invalid. Sync stopped.');
+      if(edit.format!=='nutrilog-food-edit'||edit.version!==1||!['add_food_log','update_food_log','delete_food_log'].includes(edit.action)||!/^[A-Za-z0-9_-]{8,64}$/.test(edit.operation_id||'')||!Number.isFinite(Date.parse(edit.created_at))||!edit.entry||!edit.entry.id||!/^\d{4}-\d{2}-\d{2}$/.test(edit.entry.date)||!Number.isFinite(Date.parse(edit.entry.updatedAt)))throw new Error('An encrypted ChatGPT food change is invalid. Sync stopped.');
       return edit;
     }));
     edits.push(...batch);
   }
   edits.sort((a,b)=>a.created_at.localeCompare(b.created_at)||a.operation_id.localeCompare(b.operation_id));
   const overlay={};
-  for(const edit of edits)(overlay[edit.entry.date]||(overlay[edit.entry.date]=[])).push(edit.entry);
+  payload.tombstones ||= {};
+  for(const {action,entry} of edits){
+    if(action==='delete_food_log'){
+      const tombs=payload.tombstones[entry.date] ||= [];
+      if(!tombs.some(t=>String(t.id)===String(entry.id)))tombs.push({id:entry.id,ts:Date.parse(entry.updatedAt),connectorDelete:true});
+    }else (overlay[entry.date] ||= []).push(entry);
+  }
   payload.log=mergeLogData(payload.log||{},overlay,payload.tombstones||{});
   const profileNames=Object.keys(gist.files||{}).filter(name=>name.startsWith('nutrilog-profile-edit-')&&name.endsWith('.json'));
   if(profileNames.length>1000)throw new Error('Too many ChatGPT measurement or target changes. Sync stopped.');
@@ -3846,7 +3911,9 @@ function mergeLogData(local, remote, remoteTombstones){
   state.tombstones=allTombstones;
   lsSet('nl_tombstones',state.tombstones);
 
+  const deletedIds=new Set(Object.values(allTombstones).flat().filter(t=>t.connectorDelete).map(t=>String(t.id)));
   function tombstonedOn(date, entry){
+    if(deletedIds.has(String(entry.id)))return true;
     const tombs=allTombstones[date]||[];
     return tombs.some(t=>logTombstoneMatches(date,entry,t));
   }

@@ -84,3 +84,15 @@ test('auto push preserves ChatGPT body records and nutrition targets alongside l
   await ctx.silentPush();p=await decryptNutrilogPayload(JSON.parse(written.files['nutrilog.json'].content),key);assert.equal(p.targets.cal,1850);assert.equal(p.measurements.length,1);assert.equal(p.measurements[0].weight,103);
   cloud.files['nutrilog-profile-edit-bad-file.json']={content:'{"bad":true}'};written=null;await ctx.silentPush();assert.equal(written,null);
 });
+
+test('encrypted deletion survives repeated merges with a stale diary and update',async()=>{
+  const {ctx}=context(),cloud=await gist();
+  const deletion={...edit,action:'delete_food_log',operation_id:'test-delete-0001'};
+  cloud.files['nutrilog-food-edit-test-delete-0001.json']={content:JSON.stringify(await encryptNutrilogPayload(deletion,key))};
+  for(let i=0;i<2;i++){
+    const p=await ctx.mergeConnectorFoodEdits({log:{[base.date]:[base]}},cloud);
+    assert.equal(p.log[base.date],undefined);
+    assert.equal(ctx.state.tombstones[base.date].length,1);
+    assert.equal(ctx.mergeLogData({[base.date]:[base]},p.log,p.tombstones)[base.date],undefined);
+  }
+});

@@ -45,3 +45,38 @@ test('reads an English liquid label and converts kJ when kcal is absent',()=>{
 test('leaves nutrients null when the photo text does not contain them',()=>{
   assert.deepEqual(parsed('Product name only'),{cal:null,prot:null,carb:null,fat:null,fiber:null,unit:'g'});
 });
+
+test('label camera starts directly, captures locally and releases late streams',async()=>{
+  const elements={},settings={};
+  let stopped=0,photo;
+  const stream={getTracks:()=>[{stop(){stopped++}}]};
+  const ctx=vm.createContext({
+    navigator:{mediaDevices:{getUserMedia:async()=>stream}},
+    window:{addEventListener(){}},
+    document:{
+      addEventListener(){},
+      getElementById:id=>elements[id]??={style:{display:'none'},removeAttribute(){},play:async()=>{},readyState:2},
+      createElement:()=>({getContext:()=>({drawImage(){}}),toBlob:callback=>callback('frame')})
+    },
+    lsGet:(k,v)=>settings[k]??v,lsSet:(k,v)=>settings[k]=v,
+    labelOcrSession:0,labelOcrWorker:null,labelPhotoUrl:'',normalizeBarcode:v=>v,
+    scanNutritionLabelPhoto:file=>photo=file
+  });
+  vm.runInContext(range('let labelCameraSession=0','function normalizeNutritionOcr(text)'),ctx);
+  ctx.openLabelEntry('',true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(elements['lf-video'].srcObject,stream);
+  assert.equal(settings.nl_label_camera,true);
+  ctx.captureLabel();
+  assert.equal(photo,'frame');
+  assert.equal(stopped,1);
+  const pending=ctx.startLabelCamera();
+  ctx.closeLabelEntry();
+  await pending;
+  assert.equal(stopped,2);
+  assert.equal(elements['lf-video'].srcObject,null);
+  ctx.navigator.mediaDevices.getUserMedia=async()=>{throw new Error('denied')};
+  await ctx.startLabelCamera();
+  assert.equal(settings.nl_label_camera,false);
+  assert.match(elements['lf-photo-status'].textContent,/site settings/);
+});

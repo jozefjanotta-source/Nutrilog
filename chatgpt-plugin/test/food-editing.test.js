@@ -94,3 +94,23 @@ test('rate-limit bootstrap never uses credentials from a different backup',async
   };
   const r=await call(cloud,'add_food_log',add);assert.equal(r.isError,true);assert.equal(authenticated,false);
 });
+
+test('delete requires current revision, preserves other foods and replays once',async()=>{
+  const cloud=await fakeCloud();
+  await call(cloud,'add_food_log',add);
+  const args={date:add.date,operation_id:'test-delete-0001',entry_id:entry.id,expected_revision:await foodEntryRevision(entry)};
+  const remove=(params)=>call(cloud,'delete_food_log',params);
+  assert.equal((await remove({...args,expected_revision:'0'.repeat(64)})).isError,true);
+  assert.equal((await remove({...args,changes:{}})).isError,true);
+  const result=await remove(args);
+  assert.equal(result.structuredContent.deleted,true);
+  assert.equal(result.structuredContent.totals.calories,107);
+  assert.equal((await remove(args)).structuredContent.replayed,true);
+  assert.equal((await remove({...args,operation_id:'test-delete-0002'})).isError,true);
+  assert.equal(cloud.calls.filter(c=>c.options.method==='PATCH').length,2);
+  const read=await call(cloud,'get_daily_nutrition',{date:add.date});
+  assert.deepEqual(read.structuredContent.items.map(i=>i.name),['Banana']);
+  const last=read.structuredContent.items[0];
+  const empty=await remove({...args,operation_id:'test-delete-last',entry_id:last.entry_id,expected_revision:last.revision});
+  assert.equal(empty.structuredContent.totals.calories,0);
+});

@@ -126,6 +126,16 @@ const TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
+    name: "delete_food_log",
+    description: "Delete one diary entry only on explicit request. Read get_daily_nutrition first for entry_id and revision. Clarify ambiguous matches. Reuse identical arguments and operation_id on retries. Sync removes the entry from devices, leaving reusable foods intact.",
+    inputSchema: { type: "object", additionalProperties: false, properties: {
+      date: RANGE_PROPERTIES.from, operation_id: OPERATION_PROPERTY,
+      entry_id: { type: "string", minLength: 1, maxLength: 2000 },
+      expected_revision: { type: "string", pattern: "^[a-f0-9]{64}$" },
+    }, required: ["date", "operation_id", "entry_id", "expected_revision"] },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+  },
+  {
     name: "update_food_log",
     description: "Change exactly one existing food entry ONLY when the user requests it. First read get_daily_nutrition to obtain its entry_id and revision; resolve duplicate/ambiguous names before writing. Rejects stale revisions. Supply changed portion totals, or portion_multiplier plus a new amount to scale all existing nutrition. Date is the entry's current date; this tool does not move or delete entries. Encrypted changes merge into Nutrilog on its next sync. Reuse operation_id and identical arguments on retries.",
     inputSchema: { type: "object", additionalProperties: false, properties: {
@@ -159,7 +169,7 @@ const page = `<!doctype html>
     <main>
       <h1>Nutrilog private connector</h1>
       <p><strong>Nutrilog remains the primary application.</strong></p>
-      <p>This private connector lets ChatGPT read diary days, body measurements and progress. When you enable ChatGPT editing in Nutrilog Settings, ChatGPT can also add or change requested diary entries, search your reusable foods, add verified foods to your encrypted database, log body measurements, and set calorie and macro targets. Updates appear in Nutrilog on its next sync.</p>
+      <p>This private connector lets ChatGPT read diary days, body measurements and progress. When you enable ChatGPT editing in Nutrilog Settings, ChatGPT can also add, change or delete requested diary entries, search your reusable foods, add verified foods to your encrypted database, log body measurements, and set calorie and macro targets. Updates appear in Nutrilog on its next sync.</p>
     </main>
   </body>
 </html>`;
@@ -659,13 +669,15 @@ function strictText(value, max, label) {
 }
 export function validateFoodArgs(name, args) {
   const update = name === "update_food_log";
-  exactObject(args, update ? ["date", "operation_id", "entry_id", "expected_revision", "changes"] : ["date", "operation_id", ...Object.keys(FOOD_FIELDS)], "Unexpected food arguments.");
+  const deleting = name === "delete_food_log";
+  exactObject(args, deleting ? ["date", "operation_id", "entry_id", "expected_revision"] : update ? ["date", "operation_id", "entry_id", "expected_revision", "changes"] : ["date", "operation_id", ...Object.keys(FOOD_FIELDS)], "Unexpected food arguments.");
   if (!validDate(args.date)) throw new Error("date must be a real date in YYYY-MM-DD form.");
   if (typeof args.operation_id !== "string" || !/^[A-Za-z0-9_-]{8,64}$/.test(args.operation_id)) throw new Error("operation_id must contain 8–64 letters, digits, underscores or hyphens.");
   const fields = update ? args.changes : args;
-  if (update) {
+  if (update || deleting) {
     strictText(args.entry_id, 2000, "entry_id");
     if (typeof args.expected_revision !== "string" || !/^[a-f0-9]{64}$/.test(args.expected_revision)) throw new Error("Read the current entry revision before editing.");
+    if (deleting) return;
     exactObject(fields, [...Object.keys(FOOD_FIELDS), "portion_multiplier"], "Unexpected food changes.");
     if (!Object.keys(fields).length) throw new Error("Supply at least one food change.");
   }
@@ -738,6 +750,12 @@ export function applyFoodEdits(payload, edits) {
   for (const edit of edits.sort((a, b) => a.created_at.localeCompare(b.created_at) || a.operation_id.localeCompare(b.operation_id))) {
     const entry = edit.entry;
     if (!entry || !validDate(entry.date) || !entry.id || !Number.isFinite(Date.parse(entry.updatedAt))) throw new Error("An encrypted food change is invalid. No data was modified.");
+    if (edit.action === "delete_food_log") {
+      const tombs = ((payload.tombstones ||= {})[entry.date] ||= []);
+      if (!tombs.some(t => String(t.id) === String(entry.id))) tombs.push({ id: entry.id, ts: Date.parse(entry.updatedAt) });
+      byId.delete(String(entry.id));
+      continue;
+    }
     if (foodDeleted(payload, entry)) continue;
     const current = byId.get(String(entry.id));
     // Stable IDs and latest timestamps keep app edits, moves and deletions.
@@ -758,7 +776,7 @@ async function applyGistFoodEdits(payload, gist, encryptionKey, fetchImpl) {
   for (let i = 0; i < names.length; i += 10) {
     const batch = await Promise.all(names.slice(i, i + 10).map(async name => {
       const edit = await decodedGistFile(gist.files[name], config, fetchImpl);
-      if (edit.format !== "nutrilog-food-edit" || edit.version !== 1 || !["add_food_log", "update_food_log"].includes(edit.action) || !/^[A-Za-z0-9_-]{8,64}$/.test(edit.operation_id || "") || !Number.isFinite(Date.parse(edit.created_at))) throw new Error("An encrypted food change is invalid.");
+      if (edit.format !== "nutrilog-food-edit" || edit.version !== 1 || !["add_food_log", "update_food_log", "delete_food_log"].includes(edit.action) || !/^[A-Za-z0-9_-]{8,64}$/.test(edit.operation_id || "") || !Number.isFinite(Date.parse(edit.created_at))) throw new Error("An encrypted food change is invalid.");
       return edit;
     }));
     edits.push(...batch);
@@ -845,13 +863,13 @@ function accessToken(access, config) {
 async function saveFoodEdit(config, snapshot, name, args, fetchImpl) {
   const token = await writeAccess(config, snapshot, fetchImpl);
   const requestHash = await digest(JSON.stringify([name, args.date, args.entry_id ?? null, args.expected_revision ?? null,
-    Object.keys(name === "add_food_log" ? FOOD_FIELDS : args.changes).sort().map(key => [key, name === "add_food_log" ? args[key] : args.changes[key]])]));
+    Object.keys(name === "add_food_log" ? FOOD_FIELDS : args.changes ?? {}).sort().map(key => [key, name === "add_food_log" ? args[key] : args.changes[key]])]));
   const filename = EDIT_PREFIX + args.operation_id + ".json";
   const previous = snapshot.gist.files[filename];
   if (previous) {
     const edit = await decodedGistFile(previous, config, fetchImpl);
     if (edit.request_hash !== requestHash) throw new Error("This operation_id was already used for different changes. Use a new operation_id.");
-    return foodEditResult(snapshot.payload, args.date, edit.entry, true, snapshot.updatedAt);
+    return foodEditResult(snapshot.payload, args.date, edit.entry, true, snapshot.updatedAt, name);
   }
   if (Object.keys(snapshot.gist.files).filter(k => k.startsWith(EDIT_PREFIX)).length >= MAX_EDIT_FILES) throw new Error("The connector food-change history is full. No data was modified.");
   let entry;
@@ -865,7 +883,7 @@ async function saveFoodEdit(config, snapshot, name, args, fetchImpl) {
     if (await foodEntryRevision(current) !== args.expected_revision) throw new Error("The food entry changed since it was read. Read the diary again before editing.");
     entry = { ...current, updatedAt: new Date(Math.max(Date.now(), (Date.parse(current.updatedAt) || 0) + 1)).toISOString() };
   }
-  const fields = name === "add_food_log" ? args : args.changes;
+  const fields = name === "add_food_log" ? args : args.changes ?? {};
   for (const key of ["name", "meal", "amount"]) if (fields[key] !== undefined) entry[key === "amount" ? "amountLabel" : key] = fields[key].trim();
   for (const [key, field] of Object.entries(NUTRITION_FIELDS)) {
     if (fields[key] !== undefined) entry[field] = fields[key];
@@ -892,7 +910,7 @@ async function saveFoodEdit(config, snapshot, name, args, fetchImpl) {
   const verified = await readNutrilogGist(config, fetchImpl);
   const saved = verified.gist?.files?.[filename];
   if (!saved || (await decodedGistFile(saved, config, fetchImpl)).request_hash !== requestHash) throw new Error("Save could not be verified. Retry with the same operation_id and identical arguments.");
-  return foodEditResult(verified.payload, args.date, entry, false, verified.updatedAt);
+  return foodEditResult(verified.payload, args.date, entry, false, verified.updatedAt, name);
 }
 async function saveDatabaseFood(config, snapshot, args, fetchImpl) {
   const token = await writeAccess(config, snapshot, fetchImpl);
@@ -950,11 +968,12 @@ function databaseFoodResult(food, replayed, updatedAt) {
     structuredContent: { saved: true, replayed, food, source_updated_at: updatedAt, sync: "encrypted_food_database", device_sync_required: true },
   };
 }
-async function foodEditResult(payload, date, entry, replayed, updatedAt) {
+async function foodEditResult(payload, date, entry, replayed, updatedAt, name) {
+  const deleted = name === "delete_food_log";
   const data = await dailyNutritionWithRevisions(payload, date, updatedAt);
   const item = data.items.find(item => item.entry_id === String(entry.id));
-  return { content: [{ type: "text", text: `${replayed ? "Already saved" : "Saved"}: ${entry.name} (${entry.amountLabel}) on ${date}. Open or Pull Nutrilog to sync it to your device.` }],
-    structuredContent: { saved: true, replayed, date, entry: item ?? null, totals: data.totals, sync: "encrypted_cloud_change", device_sync_required: true } };
+  return { content: [{ type: "text", text: `${replayed ? "Already saved" : "Saved"}: ${deleted ? "Deleted " : ""}${entry.name} (${entry.amountLabel}) on ${date}. Open or Pull Nutrilog to sync it to your device.` }],
+    structuredContent: { saved: true, replayed, date, deleted, entry: item ?? null, totals: data.totals, sync: "encrypted_cloud_change", device_sync_required: true } };
 }
 
 function configuration(env) {
@@ -1111,7 +1130,7 @@ async function mcp(request, env, fetchImpl) {
     } else if (name === "search_food_database") validateDatabaseSearchArgs(args);
     else if (name === "add_food_to_database") validateDatabaseFoodArgs(args);
     else if (['add_body_measurement','get_nutrition_targets','set_nutrition_targets'].includes(name)) validateProfileArgs(name,args);
-    else if (name === "add_food_log" || name === "update_food_log") validateFoodArgs(name, args);
+    else if (["add_food_log", "update_food_log", "delete_food_log"].includes(name)) validateFoodArgs(name, args);
     else validateMeasurementArgs(name, args);
   } catch (error) {
     return rpcResult(body.id, toolFailure(error.message));
@@ -1135,7 +1154,7 @@ async function mcp(request, env, fetchImpl) {
         structuredContent: { query: args.query, count: items.length, items, source_updated_at: updatedAt } });
     }
     if (name === "add_food_to_database") return rpcResult(body.id, await saveDatabaseFood(config, snapshot, args, fetchImpl));
-    if (name === "add_food_log" || name === "update_food_log") return rpcResult(body.id, await saveFoodEdit(config, snapshot, name, args, fetchImpl));
+    if (["add_food_log", "update_food_log", "delete_food_log"].includes(name)) return rpcResult(body.id, await saveFoodEdit(config, snapshot, name, args, fetchImpl));
     if (name === TOOL.name) return rpcResult(body.id, toolSuccess(await dailyNutritionWithRevisions(payload, args.date, updatedAt)));
     const operation = { get_latest_measurements: latestMeasurements, get_measurement_history: measurementHistory, get_weight_progress: weightProgress }[name];
     const data = operation(payload, args, updatedAt);
